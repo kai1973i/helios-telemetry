@@ -2,7 +2,10 @@ import type { ConfigValue, WidgetConfig } from '../types'
 
 const rawBase = (import.meta.env.VITE_API_BASE as string | undefined)?.trim()
 const API_BASE = rawBase ? rawBase.replace(/\/+$/, '') : '/api/v1'
-const API_TOKEN = (import.meta.env.VITE_API_TOKEN as string | undefined)?.trim() || 'helios-operator'
+// Only read from the environment. Never ship a default token in the bundle.
+const API_TOKEN = (import.meta.env.VITE_API_TOKEN as string | undefined)?.trim() ?? ''
+/** True when a token is configured; without it the UI stays read-only. */
+export const hasApiToken = API_TOKEN.length > 0
 
 export class ApiRequestError extends Error {
   status: number
@@ -190,7 +193,7 @@ interface RequestOptions {
 
 async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<{ data: T; etag: string | null }> {
   const headers: Record<string, string> = { Accept: 'application/json' }
-  if (options.auth !== false) headers.Authorization = `Bearer ${API_TOKEN}`
+  if (options.auth !== false && API_TOKEN) headers.Authorization = `Bearer ${API_TOKEN}`
   if (options.body !== undefined) headers['Content-Type'] = 'application/json'
   if (options.version !== undefined) headers['If-Match'] = `"v${options.version}"`
 
@@ -342,10 +345,8 @@ export async function deleteAlert(id: string): Promise<void> {
  * Relative URLs go through the Vite dev proxy (see vite.config.ts).
  */
 export function createTelemetryStream(): EventSource {
-  const params = new URLSearchParams({
-    streams: 'raw,alerts,health',
-    token: API_TOKEN,
-  })
+  const params = new URLSearchParams({ streams: 'raw,alerts,health' })
+  if (API_TOKEN) params.set('token', API_TOKEN)
   return new EventSource(apiUrl(`/stream/sse?${params.toString()}`))
 }
 

@@ -7,6 +7,7 @@ import {
   getPreset,
   getPresets,
   getWorkspaces,
+  hasApiToken,
   putPluginConfig,
   putWorkspace,
   toWidgetConfig,
@@ -173,7 +174,7 @@ export default function App() {
 
   // ---------- persist workspace layout on changes (debounced, ETag guarded) ----------
   useEffect(() => {
-    if (!backendReady || !workspaceId) return
+    if (!backendReady || !workspaceId || !hasApiToken) return
     if (skipPersistRef.current) {
       skipPersistRef.current = false
       return
@@ -389,6 +390,10 @@ export default function App() {
     async (widget: WidgetInstance, config: WidgetConfig) => {
       const type = widget.type
       const name = catalogRef.current[type].name
+      if (!hasApiToken) {
+        showToast('No API token set — settings cannot be saved')
+        return
+      }
       try {
         let version = configVersionsRef.current[type]
         if (version === undefined) {
@@ -425,6 +430,10 @@ export default function App() {
 
   // ---------- save preset (layout + plugin configs) on the server ----------
   const savePreset = async () => {
+    if (!hasApiToken) {
+      showToast('No API token set — preset cannot be saved')
+      return
+    }
     const layout = layoutToPreset(state, catalogRef.current)
     const pluginConfigs = pluginConfigsFromCatalog(catalogRef.current)
 
@@ -529,6 +538,21 @@ export default function App() {
 
       <TabBar tabs={tabs} activeTabId={activeTabId} onSelect={selectTab} onNewTab={newTab} />
 
+      {!hasApiToken && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-snug text-amber-200"
+        >
+          <Icon name="bell" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
+          <span>
+            <span className="font-semibold text-amber-100">Read-only mode:</span> no API token
+            is configured. Inspector settings and presets cannot be saved without a token. Set{' '}
+            <code className="rounded bg-amber-500/15 px-1 font-mono text-[10px] text-amber-100">VITE_API_TOKEN</code>{' '}
+            in your environment and restart the dev server. Telemetry is still live.
+          </span>
+        </div>
+      )}
+
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
         <Sidebar
           open={sidebarOpen}
@@ -607,6 +631,7 @@ export default function App() {
           onToggle={() => setInspectorOpen((open) => !open)}
           widget={selectedWidget}
           meta={selectedMeta}
+          canPersist={hasApiToken}
           onApply={(config) => {
             if (!selectedWidget) return
             void applyWidgetConfig(selectedWidget, config)

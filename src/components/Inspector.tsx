@@ -7,6 +7,7 @@ interface InspectorProps {
   onToggle: () => void
   widget: WidgetInstance | null
   meta: PluginMeta | null
+  canPersist?: boolean
   onApply: (config: WidgetConfig) => void
 }
 
@@ -16,7 +17,7 @@ function sliderText(field: Extract<SchemaField, { kind: 'slider' }>, value: numb
   return `${value.toFixed(decimals)}${field.unit ? ` ${field.unit}` : ''}`
 }
 
-export function Inspector({ open, onToggle, widget, meta, onApply }: InspectorProps) {
+export function Inspector({ open, onToggle, widget, meta, canPersist = true, onApply }: InspectorProps) {
   const [draft, setDraft] = useState<WidgetConfig>(() => (widget ? { ...widget.config } : {}))
   const [applied, setApplied] = useState(false)
   const timer = useRef<number | null>(null)
@@ -200,16 +201,27 @@ export function Inspector({ open, onToggle, widget, meta, onApply }: InspectorPr
           </div>
 
           <div className="space-y-2 border-t border-slate-800/80 px-3 py-3">
+            {!canPersist && (
+              <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] leading-snug text-amber-200">
+                No API token set. Changes cannot be saved until{' '}
+                <code className="font-mono text-[10px] text-amber-100">VITE_API_TOKEN</code> is
+                provided.
+              </p>
+            )}
             <button
               type="button"
               onClick={apply}
+              disabled={!canPersist}
+              title={canPersist ? 'Save configuration' : 'Set VITE_API_TOKEN to save settings'}
               className={`flex w-full items-center justify-center gap-1.5 rounded-md px-3 py-2 text-xs font-semibold transition ${
-                applied
-                  ? 'bg-emerald-500 text-slate-950'
-                  : 'bg-cyan-500 text-slate-950 hover:bg-cyan-400'
+                !canPersist
+                  ? 'cursor-not-allowed bg-slate-700 text-slate-400'
+                  : applied
+                    ? 'bg-emerald-500 text-slate-950'
+                    : 'bg-cyan-500 text-slate-950 hover:bg-cyan-400'
               }`}
             >
-              {applied ? (
+              {applied && canPersist ? (
                 <>
                   <Icon name="check" className="h-3.5 w-3.5" strokeWidth={2.4} />
                   Widget Updated
@@ -219,7 +231,9 @@ export function Inspector({ open, onToggle, widget, meta, onApply }: InspectorPr
               )}
             </button>
             <p className="text-center text-[10px] text-slate-500">
-              Changes apply after pressing Update Widget.
+              {canPersist
+                ? 'Changes apply after pressing Update Widget.'
+                : 'Read-only: set VITE_API_TOKEN to save settings.'}
             </p>
           </div>
         </>
