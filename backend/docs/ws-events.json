@@ -1,0 +1,104 @@
+{
+  "heliosStreamContractsVersion": "1.0.0",
+  "description": "Transport contracts for the HELIOS live streams. The same envelope is used by WebSocket (/ws) and SSE (/api/v1/stream/sse). Raw telemetry and inference model outputs travel on separate stream kinds so plugins can subscribe to them independently.",
+  "endpoints": {
+    "websocket": {
+      "url": "ws://localhost:8787/ws?token=<api-key>&channels=solar_wind.speed,imf.bz&streams=raw,inference",
+      "protocol": "JSON text frames. Server sends envelopes; client sends control messages.",
+      "auth": "?token=<api-key> or Authorization: Bearer <api-key>. Anonymous connections allowed while HELIOS_DEV_ALLOW_ANONYMOUS=true."
+    },
+    "sse": {
+      "url": "GET http://localhost:8787/api/v1/stream/sse?token=<api-key>&channels=solar_wind.speed&streams=raw",
+      "protocol": "text/event-stream. Each event is `event: <envelope.type>` followed by `data: <json envelope>`.",
+      "control": "Use the clientId from the hello event with POST /api/v1/stream/control { clientId, action, channels?, streams? }."
+    }
+  },
+  "streams": {
+    "raw": { "description": "Raw telemetry (satellite feeds, indices, aurora, satellite health) sampled by ingestion adapters." },
+    "inference": { "description": "Model outputs only (substorm onset probability). Never mixed into raw channels." },
+    "alerts": { "description": "Alert engine events: new alerts and status changes." },
+    "health": { "description": "Adapter/stream health changes and heartbeats." }
+  },
+  "envelope": {
+    "type": "object",
+    "required": ["type", "stream", "ts", "sequence", "data"],
+    "properties": {
+      "type": { "type": "string", "enum": ["hello", "snapshot", "telemetry", "adapter_health", "alert", "alert_update", "inference", "heartbeat", "control", "pong", "error"] },
+      "stream": { "type": "string", "enum": ["raw", "inference", "alerts", "health", "control"] },
+      "ts": { "type": "string", "format": "date-time" },
+      "sequence": { "type": "integer", "description": "Monotonic server-side event counter." },
+      "data": { "type": "object" }
+    }
+  },
+  "serverEvents": {
+    "hello": {
+      "stream": "control",
+      "data": { "clientId": "cl_ab12cd34ef56", "kind": "ws | sse", "availableStreams": ["raw", "inference", "alerts", "health"] }
+    },
+    "snapshot": {
+      "stream": "raw",
+      "data": {
+        "readings": { "<channel>": { "value": "number", "ts": "epoch_ms", "unit": "string", "stale": "boolean", "payload": "optional object" } },
+        "channels": [{ "channel": "string", "unit": "string" }]
+      }
+    },
+    "telemetry": {
+      "stream": "raw",
+      "data": {
+        "tick": "integer",
+        "channels": {
+          "<channel>": { "value": "number", "ts": "epoch_ms", "unit": "string", "stale": "boolean", "payload": "optional object" }
+        }
+      },
+      "channels": [
+        "solar_wind.speed",
+        "solar_wind.density",
+        "imf.bz",
+        "imf.by",
+        "imf.bx",
+        "imf.bt",
+        "kp.index",
+        "goes.xray_flux",
+        "aurora.oval.activity",
+        "sat.health"
+      ]
+    },
+    "adapter_health": {
+      "stream": "health",
+      "data": {
+        "overall": "ok | degraded | down",
+        "adapters": [{ "id": "string", "status": "ok | degraded | down | disabled", "consecutiveFailures": "integer", "lastError": "string | null", "backoffUntil": "epoch_ms | null" }],
+        "staleChannels": ["channel names serving last-known-good values"]
+      }
+    },
+    "alert": {
+      "stream": "alerts",
+      "data": { "alert": { "id": "alt_...", "pluginId": "string", "ruleId": "string", "severity": "alert | warn | info", "title": "string", "message": "string", "value": "number | null", "threshold": "number | null", "status": "open | ack | resolved", "dedupeKey": "string", "count": "integer", "ts": "ISO-8601" } }
+    },
+    "alert_update": {
+      "stream": "alerts",
+      "data": { "alert": "same shape as alert event, after ack/resolve/reopen" }
+    },
+    "inference": {
+      "stream": "inference",
+      "data": { "jobId": "inf_...", "inference": { "id": "sub_...", "stream": "inference.substorm", "modelVersion": "string", "horizons": [{ "horizonMinutes": 15, "probability": 0.0, "lower": 0.0, "upper": 1.0 }], "features": "object", "calibration": "object", "latencyMs": "number" } }
+    },
+    "heartbeat": { "stream": "health", "data": { "ts": "ISO-8601", "sequence": "integer" } },
+    "pong": { "stream": "control", "data": { "ts": "ISO-8601" } },
+    "control": { "stream": "control", "data": { "clientId": "string", "paused": "boolean", "channels": "string[] | null", "streams": "string[] | null" } },
+    "error": { "stream": "control", "data": { "code": "UNKNOWN_MESSAGE | INVALID_JSON", "message": "string" } }
+  },
+  "clientMessages": {
+    "pause": { "type": "pause", "effect": "Stop raw/inference/alerts/health events for this client. Dropped events are counted in metrics stream.droppedWhilePaused. Control/pong still delivered." },
+    "resume": { "type": "resume", "effect": "Resume delivery. No replay of dropped events." },
+    "subscribe": { "type": "subscribe", "channels": ["optional channel list"], "streams": ["optional stream list"] },
+    "unsubscribe": { "type": "unsubscribe", "channels": ["optional channel list"], "streams": ["optional stream list"] },
+    "reset": { "type": "reset", "effect": "Remove all channel and stream filters." },
+    "ping": { "type": "ping", "effect": "Server replies with a pong envelope." }
+  },
+  "sseControlExamples": {
+    "pause": "POST /api/v1/stream/control { \"clientId\": \"cl_...\", \"action\": \"pause\" }",
+    "resume": "POST /api/v1/stream/control { \"clientId\": \"cl_...\", \"action\": \"resume\" }",
+    "subscribeInference": "POST /api/v1/stream/control { \"clientId\": \"cl_...\", \"action\": \"subscribe\", \"streams\": [\"inference\"] }"
+  }
+}

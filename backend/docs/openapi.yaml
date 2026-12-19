@@ -1,0 +1,1106 @@
+openapi: 3.0.3
+info:
+  title: HELIOS // MODULAR TELEMETRY API
+  version: 0.1.0
+  description: |
+    Backend for the plugin-based space weather dashboard. Covers the plugin registry,
+    validated plugin configuration, workspaces/tabs and layout presets with ETag based
+    optimistic concurrency, telemetry snapshots and history windows, alerting, webhooks,
+    substorm inference, replay control, audit and metrics.
+
+    Authentication: send `Authorization: Bearer <key>` (or `X-API-Key: <key>`).
+    For SSE/WebSocket you may pass `?token=<key>`.
+    Dev keys: `helios-admin` (admin), `helios-operator` (operator), `helios-viewer` (viewer).
+    Anonymous reads are allowed while `HELIOS_DEV_ALLOW_ANONYMOUS=true` (default) and act as viewer.
+
+    Roles: viewer < operator < admin.
+    - viewer: read everything.
+    - operator: update plugin configs, workspaces, presets, alert rules, alert status, webhooks, replay, failure injection, inference jobs.
+    - admin: install/uninstall custom plugins (plus everything operator can do).
+servers:
+  - url: http://localhost:8787
+    description: Local dev server
+tags:
+  - name: System
+  - name: Plugins
+  - name: Workspaces
+  - name: Presets
+  - name: Telemetry
+  - name: Streaming
+  - name: Alerts
+  - name: Inference
+  - name: Adapters
+  - name: Observability
+security:
+  - bearerAuth: []
+  - {}
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Liveness and adapter health summary (public)
+      responses:
+        '200':
+          description: Service status
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+  /api/v1/openapi.yaml:
+    get:
+      tags: [System]
+      summary: This OpenAPI document
+      responses:
+        '200':
+          description: YAML document
+          content:
+            application/yaml:
+              schema: { type: string }
+  /api/v1/plugins:
+    get:
+      tags: [Plugins]
+      summary: List installed plugins (core + custom)
+      responses:
+        '200':
+          description: Plugin list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  plugins:
+                    type: array
+                    items: { $ref: '#/components/schemas/PluginManifest' }
+                  count: { type: integer }
+    post:
+      tags: [Plugins]
+      summary: Install a custom plugin manifest (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PluginManifestInput' }
+      responses:
+        '201':
+          description: Installed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  plugin: { $ref: '#/components/schemas/PluginManifest' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Plugins]
+      summary: Get one plugin manifest
+      responses:
+        '200':
+          description: Plugin
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  plugin: { $ref: '#/components/schemas/PluginManifest' }
+        '404': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [Plugins]
+      summary: Uninstall a custom plugin (admin). Core plugins return 409.
+      responses:
+        '200':
+          description: Removed
+        '409': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/{id}/config:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Plugins]
+      summary: Get stored plugin configuration and its JSON Schema
+      responses:
+        '200':
+          description: Config record (ETag header carries `"v<version>"`)
+          headers:
+            ETag:
+              schema: { type: string }
+              example: '"v1"'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConfigRecord' }
+        '404': { $ref: '#/components/responses/Error' }
+    put:
+      tags: [Plugins]
+      summary: Validate and persist plugin configuration (operator)
+      description: |
+        Requires an optimistic concurrency precondition: `If-Match: "v<version>"` header
+        or `version` in the body. Missing precondition -> 428, stale version -> 412.
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          schema: { type: string }
+          example: '"v1"'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [config]
+              properties:
+                config: { type: object, additionalProperties: true }
+                version: { type: integer }
+      responses:
+        '200':
+          description: Updated config record with new ETag
+          headers:
+            ETag:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConfigRecord' }
+        '412': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '428': { $ref: '#/components/responses/Error' }
+  /api/v1/workspaces:
+    get:
+      tags: [Workspaces]
+      summary: List workspaces with tab metadata
+      responses:
+        '200':
+          description: Workspaces
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  activeWorkspaceId: { type: string }
+                  workspaces:
+                    type: array
+                    items: { $ref: '#/components/schemas/Workspace' }
+    post:
+      tags: [Workspaces]
+      summary: Create a workspace (operator)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                description: { type: string }
+                activeTabId: { type: string }
+                customizable: { type: boolean }
+                tabs:
+                  type: array
+                  items: { $ref: '#/components/schemas/WorkspaceTab' }
+      responses:
+        '201':
+          description: Created workspace
+        '422': { $ref: '#/components/responses/Error' }
+  /api/v1/workspaces/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Workspaces]
+      summary: Get workspace (ETag header)
+      responses:
+        '200':
+          description: Workspace
+          headers:
+            ETag:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  workspace: { $ref: '#/components/schemas/Workspace' }
+                  etag: { type: string }
+        '404': { $ref: '#/components/responses/Error' }
+    put:
+      tags: [Workspaces]
+      summary: Update workspace (operator, requires If-Match / version)
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                description: { type: string }
+                customizable: { type: boolean }
+                activeTabId: { type: string }
+                version: { type: integer }
+                tabs:
+                  type: array
+                  items: { $ref: '#/components/schemas/WorkspaceTab' }
+      responses:
+        '200': { description: Updated workspace with new ETag }
+        '412': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '428': { $ref: '#/components/responses/Error' }
+  /api/v1/workspaces/{id}/tabs:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Workspaces]
+      summary: Tab metadata including activePluginCount
+      responses:
+        '200': { description: Tabs }
+  /api/v1/presets:
+    get:
+      tags: [Presets]
+      summary: List presets (optional ?workspaceId=)
+      responses:
+        '200': { description: Presets }
+    post:
+      tags: [Presets]
+      summary: Save current workspace layout as preset (operator)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                workspaceId: { type: string }
+                layout: { $ref: '#/components/schemas/PresetLayout' }
+                pluginConfigs: { type: object, additionalProperties: { type: object } }
+      responses:
+        '201': { description: Preset created }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/v1/presets/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Presets]
+      summary: Get preset (ETag header)
+      responses:
+        '200': { description: Preset }
+        '404': { $ref: '#/components/responses/Error' }
+    put:
+      tags: [Presets]
+      summary: Update preset (operator, requires If-Match / version)
+      responses:
+        '200': { description: Preset updated }
+        '412': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [Presets]
+      summary: Delete preset (operator)
+      responses:
+        '200': { description: Preset removed }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/presets/{id}/export:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Presets]
+      summary: Export preset as portable JSON (helios.preset/v1)
+      responses:
+        '200':
+          description: Preset export envelope
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PresetExport' }
+  /api/v1/presets/import:
+    post:
+      tags: [Presets]
+      summary: Import a preset JSON envelope (operator)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PresetExport' }
+      responses:
+        '201': { description: Imported as a new preset }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/v1/presets/{id}/apply:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [Presets]
+      summary: Apply preset layout and plugin configs to a workspace (operator, requires If-Match / version)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                workspaceId: { type: string }
+                version: { type: integer }
+      responses:
+        '200': { description: Workspace with applied preset }
+        '412': { $ref: '#/components/responses/Error' }
+  /api/v1/telemetry/latest:
+    get:
+      tags: [Telemetry]
+      summary: Latest raw telemetry aggregate shaped for the frontend widgets
+      responses:
+        '200':
+          description: Snapshot
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TelemetryLatest' }
+  /api/v1/telemetry/channels:
+    get:
+      tags: [Telemetry]
+      summary: List telemetry channels with unit, sample count and latest reading
+      responses:
+        '200': { description: Channels }
+  /api/v1/telemetry/history:
+    get:
+      tags: [Telemetry]
+      summary: Historical samples for charts
+      parameters:
+        - name: channel
+          in: query
+          schema: { type: string }
+          example: solar_wind.speed
+        - name: channels
+          in: query
+          schema: { type: string }
+          example: solar_wind.speed,imf.bz
+        - name: window
+          in: query
+          schema: { type: string, default: 15m }
+          example: 1h
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 1000 }
+      responses:
+        '200':
+          description: Time series per channel
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  schemaVersion: { type: integer }
+                  from: { type: string, format: date-time }
+                  to: { type: string, format: date-time }
+                  series:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        channel: { type: string }
+                        unit: { type: string }
+                        count: { type: integer }
+                        samples:
+                          type: array
+                          items: { $ref: '#/components/schemas/Sample' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/telemetry/health:
+    get:
+      tags: [Telemetry]
+      summary: Adapter and stream health with stale channels
+      responses:
+        '200': { description: Health }
+  /api/v1/stream/sse:
+    get:
+      tags: [Streaming]
+      summary: Server-Sent Events stream (raw / inference / alerts / health)
+      description: |
+        Long-lived `text/event-stream` response. Events use the envelope defined in
+        `docs/ws-events.json` and are written as `event: <type>` / `data: <json>`.
+        Optional filters: `?channels=solar_wind.speed,imf.bz&streams=raw,inference`.
+        Use `POST /api/v1/stream/control` with the `clientId` from the `hello` event
+        to pause, resume, subscribe or unsubscribe.
+      parameters:
+        - name: token
+          in: query
+          schema: { type: string }
+        - name: channels
+          in: query
+          schema: { type: string }
+        - name: streams
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Event stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/stream/clients:
+    get:
+      tags: [Streaming]
+      summary: List connected SSE/WebSocket clients
+      responses:
+        '200': { description: Clients }
+  /api/v1/stream/control:
+    post:
+      tags: [Streaming]
+      summary: Pause/resume/subscribe/unsubscribe a stream client
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [clientId, action]
+              properties:
+                clientId: { type: string }
+                action: { type: string, enum: [pause, resume, subscribe, unsubscribe, reset] }
+                channels: { type: array, items: { type: string } }
+                streams: { type: array, items: { type: string, enum: [raw, inference, alerts, health] } }
+      responses:
+        '200': { description: Control acknowledged }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/v1/alerts:
+    get:
+      tags: [Alerts]
+      summary: Searchable alert log
+      parameters:
+        - name: plugin
+          in: query
+          schema: { type: string }
+        - name: severity
+          in: query
+          schema: { type: string, enum: [alert, warn, info] }
+        - name: status
+          in: query
+          schema: { type: string, enum: [open, ack, resolved] }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50 }
+      responses:
+        '200':
+          description: Alerts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  alerts:
+                    type: array
+                    items: { $ref: '#/components/schemas/Alert' }
+                  count: { type: integer }
+                  summary: { type: object }
+  /api/v1/alerts/summary:
+    get:
+      tags: [Alerts]
+      summary: Alert counts by severity and status
+      responses:
+        '200': { description: Summary }
+  /api/v1/alerts/{id}/ack:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [Alerts]
+      summary: Acknowledge an alert (operator)
+      responses:
+        '200': { description: Alert acknowledged }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/alerts/{id}/resolve:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [Alerts]
+      summary: Resolve an alert (operator)
+      responses:
+        '200': { description: Alert resolved }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/alerts/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    delete:
+      tags: [Alerts]
+      summary: Delete an alert (operator)
+      responses:
+        '200': { description: Alert removed }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/alert-rules:
+    get:
+      tags: [Alerts]
+      summary: List server-side alert rules
+      responses:
+        '200': { description: Rules }
+  /api/v1/alert-rules/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    put:
+      tags: [Alerts]
+      summary: Update an alert rule (operator, requires If-Match / version)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                operator: { type: string, enum: [gte, lte] }
+                threshold: { type: number }
+                severity: { type: string, enum: [alert, warn, info] }
+                enabled: { type: boolean }
+                cooldownMs: { type: integer, minimum: 0, maximum: 3600000 }
+                message: { type: string }
+                version: { type: integer }
+      responses:
+        '200': { description: Rule updated with new ETag }
+        '412': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '428': { $ref: '#/components/responses/Error' }
+  /api/v1/webhooks:
+    get:
+      tags: [Alerts]
+      summary: List webhook subscriptions
+      responses:
+        '200': { description: Webhooks }
+    post:
+      tags: [Alerts]
+      summary: Register a webhook for alert / inference events (operator)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string, format: uri }
+                events: { type: array, items: { type: string, enum: [alert, inference] } }
+                pluginIds: { type: array, items: { type: string }, nullable: true }
+                enabled: { type: boolean }
+      responses:
+        '201': { description: Webhook registered }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/v1/webhooks/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    delete:
+      tags: [Alerts]
+      summary: Delete a webhook (operator)
+      responses:
+        '200': { description: Webhook removed }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/webhooks/{id}/test:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [Alerts]
+      summary: Queue a test delivery (operator)
+      responses:
+        '202': { description: Queued }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/inference/substorm/latest:
+    get:
+      tags: [Inference]
+      summary: Latest substorm onset inference (separate from raw telemetry)
+      parameters:
+        - name: horizon
+          in: query
+          schema: { type: integer, enum: [15, 30, 45, 60] }
+      responses:
+        '200':
+          description: Latest inference
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  inference: { $ref: '#/components/schemas/SubstormInference' }
+                  selected: { $ref: '#/components/schemas/SubstormHorizon' }
+                  stream: { type: string, example: inference.substorm }
+  /api/v1/inference/substorm/history:
+    get:
+      tags: [Inference]
+      summary: Inference history
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50 }
+      responses:
+        '200': { description: History }
+  /api/v1/inference/substorm/jobs:
+    post:
+      tags: [Inference]
+      summary: Queue an inference job (operator)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
+      responses:
+        '202': { description: Job queued }
+    get:
+      tags: [Inference]
+      summary: List recent inference jobs
+      responses:
+        '200': { description: Jobs }
+  /api/v1/inference/substorm/jobs/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Inference]
+      summary: Get inference job status and result
+      responses:
+        '200': { description: Job }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/adapters:
+    get:
+      tags: [Adapters]
+      summary: Adapter health, ingestion mode and replay frame count
+      responses:
+        '200': { description: Adapters }
+  /api/v1/adapters/{id}/fail:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+        example: goes-16
+    post:
+      tags: [Adapters]
+      summary: Inject or clear a simulated adapter failure (operator)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fail]
+              properties:
+                fail: { type: boolean }
+      responses:
+        '200': { description: Failure state changed }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/replay/start:
+    post:
+      tags: [Adapters]
+      summary: Switch ingestion to the offline replay stream (operator)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                speed: { type: number, minimum: 0.25, maximum: 20 }
+      responses:
+        '200': { description: Replay started }
+  /api/v1/replay/stop:
+    post:
+      tags: [Adapters]
+      summary: Switch ingestion back to the mock live stream (operator)
+      responses:
+        '200': { description: Replay stopped }
+  /api/v1/replay/status:
+    get:
+      tags: [Adapters]
+      summary: Replay status
+      responses:
+        '200': { description: Status }
+  /api/v1/metrics:
+    get:
+      tags: [Observability]
+      summary: Structured metrics (ingestion lag, queue depth, error rate, stream, alerts)
+      responses:
+        '200': { description: Metrics }
+  /metrics:
+    get:
+      tags: [Observability]
+      summary: Prometheus text exposition (public)
+      responses:
+        '200':
+          description: Prometheus metrics
+          content:
+            text/plain:
+              schema: { type: string }
+  /api/v1/audit:
+    get:
+      tags: [Observability]
+      summary: Audit log for config, preset, workspace, rule and webhook changes
+      parameters:
+        - name: action
+          in: query
+          schema: { type: string }
+        - name: target
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 100 }
+      responses:
+        '200': { description: Audit entries }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  responses:
+    Error:
+      description: Structured error
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, example: CONFIG_VALIDATION_FAILED }
+            message: { type: string }
+            details: { type: object, additionalProperties: true }
+    Sample:
+      type: object
+      required: [ts, value]
+      properties:
+        ts: { type: integer, description: Unix epoch milliseconds }
+        value: { type: number }
+        payload: { type: object, additionalProperties: true }
+    PluginManifest:
+      type: object
+      required: [id, name, version, description, author, permissions, slots, streams, configSchema]
+      properties:
+        id: { type: string, pattern: '^[a-z0-9][a-z0-9-]{1,47}$', example: solar-wind }
+        name: { type: string }
+        version: { type: string, pattern: '^\\d+\\.\\d+\\.\\d+', example: 1.2.0 }
+        description: { type: string }
+        author: { type: string }
+        category: { type: string }
+        permissions:
+          type: array
+          items:
+            type: string
+            enum:
+              - telemetry:read:raw
+              - telemetry:read:history
+              - stream:subscribe:raw
+              - stream:subscribe:inference
+              - stream:subscribe:alerts
+              - stream:subscribe:health
+              - alerts:read
+              - alerts:write
+              - ui:panel
+        slots:
+          type: array
+          items: { type: string, enum: [grid, sidebar, inspector] }
+        streams:
+          type: array
+          items: { type: string, enum: [raw, inference, alerts, health] }
+        configSchema:
+          type: object
+          description: JSON Schema (draft-07 subset) for the plugin config; type object, additionalProperties false
+        sandbox: { $ref: '#/components/schemas/SandboxMeta' }
+        isCore: { type: boolean }
+        installedAt: { type: string, format: date-time }
+    PluginManifestInput:
+      allOf:
+        - $ref: '#/components/schemas/PluginManifest'
+        - type: object
+          required: [sandbox]
+      description: Manifest sent to POST /api/v1/plugins. Sandbox metadata is mandatory when the plugin subscribes to streams. network must be false.
+    SandboxMeta:
+      type: object
+      required: [runtime, memoryLimitMb, timeoutMs, network, allowedChannels]
+      properties:
+        runtime: { type: string, enum: [isolated-js] }
+        memoryLimitMb: { type: integer, minimum: 8, maximum: 512 }
+        timeoutMs: { type: integer, minimum: 10, maximum: 5000 }
+        network: { type: boolean, enum: [false] }
+        allowedChannels:
+          type: array
+          items: { type: string }
+    ConfigRecord:
+      type: object
+      properties:
+        pluginId: { type: string }
+        version: { type: integer }
+        etag: { type: string, example: '"v2"' }
+        config: { type: object, additionalProperties: true }
+        schema: { type: object, additionalProperties: true }
+        updatedAt: { type: string, format: date-time }
+        updatedBy: { type: string }
+    GridWidget:
+      type: object
+      required: [instanceId, pluginId, x, y, w, h]
+      properties:
+        instanceId: { type: string }
+        pluginId: { type: string }
+        x: { type: integer, minimum: 0 }
+        y: { type: integer, minimum: 0 }
+        w: { type: integer, minimum: 1, maximum: 24 }
+        h: { type: integer, minimum: 1, maximum: 24 }
+        config: { type: object, additionalProperties: true }
+    WorkspaceTab:
+      type: object
+      required: [id, label, grid]
+      properties:
+        id: { type: string }
+        label: { type: string }
+        order: { type: integer }
+        grid:
+          type: object
+          required: [cols, rowHeight, widgets]
+          properties:
+            cols: { type: integer, minimum: 1, maximum: 24, default: 12 }
+            rowHeight: { type: number, minimum: 20, maximum: 400, default: 72 }
+            widgets:
+              type: array
+              items: { $ref: '#/components/schemas/GridWidget' }
+    Workspace:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        schemaVersion: { type: integer, enum: [1] }
+        version: { type: integer }
+        activeTabId: { type: string }
+        customizable: { type: boolean }
+        tabs:
+          type: array
+          items: { $ref: '#/components/schemas/WorkspaceTab' }
+        tabMetadata:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              label: { type: string }
+              order: { type: integer }
+              activePluginCount: { type: integer }
+              widgetCount: { type: integer }
+              pluginIds:
+                type: array
+                items: { type: string }
+        etag: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        updatedBy: { type: string }
+    PresetLayout:
+      type: object
+      required: [activeTabId, tabs]
+      properties:
+        activeTabId: { type: string }
+        customizable: { type: boolean }
+        tabs:
+          type: array
+          items: { $ref: '#/components/schemas/WorkspaceTab' }
+    PresetExport:
+      type: object
+      required: [presetFormat, schemaVersion, preset]
+      properties:
+        presetFormat: { type: string, enum: [helios.preset/v1] }
+        schemaVersion: { type: integer, enum: [1] }
+        exportedAt: { type: string, format: date-time }
+        preset:
+          type: object
+          required: [layout, pluginConfigs]
+          properties:
+            name: { type: string }
+            workspaceId: { type: string }
+            layout: { $ref: '#/components/schemas/PresetLayout' }
+            pluginConfigs:
+              type: object
+              additionalProperties: { type: object, additionalProperties: true }
+    Alert:
+      type: object
+      properties:
+        id: { type: string }
+        ts: { type: string, format: date-time }
+        time: { type: string, example: '12:23:44' }
+        pluginId: { type: string }
+        source: { type: string }
+        ruleId: { type: string }
+        severity: { type: string, enum: [alert, warn, info] }
+        title: { type: string }
+        message: { type: string }
+        value: { type: number, nullable: true }
+        threshold: { type: number, nullable: true }
+        status: { type: string, enum: [open, ack, resolved] }
+        dedupeKey: { type: string }
+        count: { type: integer }
+        firstSeenAt: { type: string, format: date-time }
+        lastSeenAt: { type: string, format: date-time }
+    AlertRule:
+      type: object
+      properties:
+        id: { type: string }
+        pluginId: { type: string }
+        name: { type: string }
+        kind: { type: string, enum: [threshold, trend, sensor_outage, inference] }
+        metric: { type: string }
+        operator: { type: string, enum: [gte, lte] }
+        threshold: { type: number }
+        severity: { type: string, enum: [alert, warn, info] }
+        enabled: { type: boolean }
+        cooldownMs: { type: integer }
+        lookbackMs: { type: integer }
+        horizonMinutes: { type: integer }
+        message: { type: string }
+    SubstormHorizon:
+      type: object
+      properties:
+        horizonMinutes: { type: integer, enum: [15, 30, 45, 60] }
+        probability: { type: number, minimum: 0, maximum: 1 }
+        lower: { type: number }
+        upper: { type: number }
+    SubstormInference:
+      type: object
+      description: Model output stream (inference.substorm). Never mixed into raw telemetry channels.
+      properties:
+        id: { type: string }
+        ts: { type: string, format: date-time }
+        stream: { type: string, example: inference.substorm }
+        modelVersion: { type: string, example: substorm-logreg-mock-0.3.0 }
+        modelType: { type: string }
+        horizons:
+          type: array
+          items: { $ref: '#/components/schemas/SubstormHorizon' }
+        features:
+          type: object
+          properties:
+            bins: { type: integer }
+            binMinutes: { type: integer }
+            windowMinutes: { type: integer }
+            sampleCount: { type: integer }
+            meanBzNt: { type: number }
+            minBzNt: { type: number }
+            meanSpeedKms: { type: number }
+            meanKp: { type: number }
+            log10MeanXray: { type: number }
+            meanAuroraActivity: { type: number }
+        calibration:
+          type: object
+          properties:
+            method: { type: string }
+            ece: { type: number }
+            status: { type: string }
+            classImbalance:
+              type: object
+              properties:
+                positiveRate: { type: number }
+                note: { type: string }
+        inputWatermark: { type: integer }
+        latencyMs: { type: number }
+        disclaimer: { type: string }
+    TelemetryLatest:
+      type: object
+      properties:
+        schemaVersion: { type: integer }
+        updatedAt: { type: string, format: date-time }
+        tick: { type: integer }
+        mode: { type: string, enum: [mock, replay] }
+        readings:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              value: { type: number }
+              ts: { type: integer }
+              unit: { type: string }
+              stale: { type: boolean }
+              payload: { type: object }
+        widgets:
+          type: object
+          properties:
+            solarWind: { type: object }
+            imf: { type: object }
+            kp: { type: object }
+            xray: { type: object }
+            aurora: { type: object }
+            sats: { type: array, items: { type: object } }
+            substorm: { allOf: [{ $ref: '#/components/schemas/SubstormInference' }], nullable: true }
+            alerts:
+              type: array
+              items: { $ref: '#/components/schemas/Alert' }
+        health: { type: object }
+    Health:
+      type: object
+      properties:
+        status: { type: string, example: ok }
+        service: { type: string }
+        version: { type: string }
+        time: { type: string, format: date-time }
+        uptimeSec: { type: integer }
+        mode: { type: string, enum: [mock, replay] }
+        overallHealth: { type: string, enum: [ok, degraded, down] }
+        adapters:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              status: { type: string, enum: [ok, degraded, down, disabled] }
+        staleChannels:
+          type: array
+          items: { type: string }

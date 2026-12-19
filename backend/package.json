@@ -1,0 +1,23 @@
+{
+  "name": "helios-telemetry-backend",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "HELIOS // MODULAR TELEMETRY backend: plugin registry, telemetry ingestion, alerting and substorm inference",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "start": "tsx src/server.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit",
+    "smoke": "tsx scripts/smoke.ts"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  }
+}

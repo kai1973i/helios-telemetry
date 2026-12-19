@@ -1,0 +1,17 @@
+services:
+  helios-backend:
+    build: ./backend
+    ports:
+      - "8787:8787"
+    environment:
+      HELIOS_HOST: 0.0.0.0
+      HELIOS_PORT: "8787"
+      HELIOS_CORS_ORIGINS: "*"
+      HELIOS_DEV_ALLOW_ANONYMOUS: "true"
+      HELIOS_API_KEYS: "helios-admin:admin,helios-operator:operator,helios-viewer:viewer"
+    volumes:
+      - helios_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  helios_data:

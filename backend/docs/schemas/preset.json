@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "$id": "https://helios.local/schemas/preset.json",
+  "title": "HELIOS Layout Preset Export",
+  "type": "object",
+  "required": ["presetFormat", "schemaVersion", "preset"],
+  "properties": {
+    "presetFormat": { "const": "helios.preset/v1" },
+    "schemaVersion": { "const": 1 },
+    "exportedAt": { "type": "string", "format": "date-time" },
+    "preset": {
+      "type": "object",
+      "required": ["layout", "pluginConfigs"],
+      "properties": {
+        "name": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "layout": {
+          "type": "object",
+          "required": ["activeTabId", "tabs"],
+          "properties": {
+            "activeTabId": { "type": "string" },
+            "customizable": { "type": "boolean" },
+            "tabs": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "required": ["id", "label", "grid"],
+                "properties": {
+                  "id": { "type": "string" },
+                  "label": { "type": "string" },
+                  "order": { "type": "integer" },
+                  "grid": {
+                    "type": "object",
+                    "required": ["cols", "rowHeight", "widgets"],
+                    "properties": {
+                      "cols": { "type": "integer", "minimum": 1, "maximum": 24 },
+                      "rowHeight": { "type": "number", "minimum": 20, "maximum": 400 },
+                      "widgets": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "required": ["instanceId", "pluginId", "x", "y", "w", "h"],
+                          "properties": {
+                            "instanceId": { "type": "string" },
+                            "pluginId": { "type": "string" },
+                            "x": { "type": "integer", "minimum": 0 },
+                            "y": { "type": "integer", "minimum": 0 },
+                            "w": { "type": "integer", "minimum": 1, "maximum": 24 },
+                            "h": { "type": "integer", "minimum": 1, "maximum": 24 },
+                            "config": { "type": "object" }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "pluginConfigs": {
+          "type": "object",
+          "description": "Map of pluginId -> config object. Each config is validated against the plugin's configSchema (with schema defaults merged).",
+          "additionalProperties": { "type": "object" }
+        }
+      }
+    }
+  }
+}
