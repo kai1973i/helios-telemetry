@@ -1,17 +1,68 @@
 services:
   helios-backend:
-    build: ./backend
-    ports:
-      - "8787:8787"
+    image: ${HELIOS_BACKEND_IMAGE:-helios-telemetry-backend:latest}
+    build:
+      context: ./backend
+    restart: unless-stopped
     environment:
       HELIOS_HOST: 0.0.0.0
       HELIOS_PORT: "8787"
-      HELIOS_CORS_ORIGINS: "*"
-      HELIOS_DEV_ALLOW_ANONYMOUS: "true"
-      HELIOS_API_KEYS: "helios-admin:admin,helios-operator:operator,helios-viewer:viewer"
+      # Allow anonymous telemetry reads. Writes still need a token from HELIOS_API_KEYS.
+      HELIOS_DEV_ALLOW_ANONYMOUS: ${HELIOS_DEV_ALLOW_ANONYMOUS:-true}
+      # Required. Use strong keys, never the development defaults from the README.
+      HELIOS_API_KEYS: ${HELIOS_API_KEYS:?set HELIOS_API_KEYS, format key:role,key:role}
+      # Only needed if the API is called cross-origin. Same-origin calls through
+      # the frontend proxy work without it.
+      HELIOS_CORS_ORIGINS: ${HELIOS_CORS_ORIGINS:-https://helios.example.com}
+    expose:
+      - "8787"
     volumes:
       - helios_data:/app/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8787/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  helios-frontend:
+    image: ${HELIOS_FRONTEND_IMAGE:-helios-telemetry-frontend:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VITE_BASE: ${VITE_BASE:-/}
+        # Empty means the browser uses /api/v1 on the NPM domain and Nginx
+        # forwards it to helios-backend inside the internal network.
+        VITE_API_BASE: ${VITE_API_BASE:-}
     restart: unless-stopped
+    depends_on:
+      helios-backend:
+        condition: service_healthy
+    expose:
+      - "80"
+    networks:
+      - internal
+      - proxy_net
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+networks:
+  # Private network between frontend and backend. The backend is not attached
+  # to proxy_net and has no published host port.
+  internal:
+    driver: bridge
+  # Existing network created by Nginx Proxy Manager. NPM reaches the frontend
+  # as http://helios-frontend:80 on this network.
+  proxy_net:
+    external: true
+    name: proxy_net
 
 volumes:
   helios_data:

@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Test and build
+    runs-on: docker
+    container: node:24-bookworm
+    steps:
+      - name: Checkout
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Frontend install and build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Backend typecheck and smoke tests
+        working-directory: backend
+        run: |
+          npm ci
+          npm run typecheck
+          npm start > /tmp/helios-backend.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+          node -e "const wait = async () => { for (let i = 0; i < 40; i++) { try { const res = await fetch('http://127.0.0.1:8787/health'); if (res.ok) process.exit(0) } catch {} await new Promise((r) => setTimeout(r, 1000)) } process.exit(1) }; wait()"
+          npm run smoke
+
+  deploy:
+    name: Deploy on Portainer
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: docker
+    container: node:24-bookworm
+    steps:
+      - name: Trigger Portainer stack webhook
+        env:
+          PORTAINER_WEBHOOK_URL: ${{ secrets.PORTAINER_WEBHOOK_URL }}
+        run: |
+          if [ -z "$PORTAINER_WEBHOOK_URL" ]; then
+            echo "PORTAINER_WEBHOOK_URL is not configured. Skipping Portainer redeploy."
+            exit 0
+          fi
+          curl -fsS --max-time 60 -X POST "$PORTAINER_WEBHOOK_URL" > /dev/null
+          echo "Portainer redeploy triggered."

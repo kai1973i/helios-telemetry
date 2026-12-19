@@ -1,0 +1,13 @@
+node_modules
+dist
+dist-ssr
+.git
+.github
+.forgejo
+.env
+.env.*
+!.env.example
+backend/node_modules
+backend/data/state.json
+backend/data/state.json.tmp
+*.log
