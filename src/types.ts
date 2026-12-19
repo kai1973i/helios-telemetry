@@ -98,6 +98,8 @@ export interface Telemetry {
   tick: number
 }
 
+export type ConnectionStatus = 'live' | 'connecting' | 'offline'
+
 export interface WidgetProps {
   data: Telemetry
   config: WidgetConfig

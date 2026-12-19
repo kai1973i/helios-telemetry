@@ -1,23 +1,25 @@
 import { useEffect, useState } from 'react'
+import type { ConnectionStatus } from '../types'
 import { Icon } from './Icon'
 
-const WORKSPACES = ['Solar Wind Analysis', 'Aurora Watch', 'Deep Space Ops']
-
 interface TopBarProps {
-  workspace: string
-  onWorkspaceChange: (workspace: string) => void
+  workspaces: Array<{ id: string; name: string }>
+  workspaceId: string
+  onWorkspaceChange: (workspaceId: string) => void
   customizable: boolean
   onToggleCustomizable: () => void
   onAddPlugin: () => void
   onSavePreset: () => void
   presetSaved: boolean
   updatedAt: number
+  connection: ConnectionStatus
   query: string
   onQueryChange: (query: string) => void
 }
 
 export function TopBar({
-  workspace,
+  workspaces,
+  workspaceId,
   onWorkspaceChange,
   customizable,
   onToggleCustomizable,
@@ -25,6 +27,7 @@ export function TopBar({
   onSavePreset,
   presetSaved,
   updatedAt,
+  connection,
   query,
   onQueryChange,
 }: TopBarProps) {
@@ -36,6 +39,18 @@ export function TopBar({
   }, [])
 
   const ago = Math.max(0, (now - updatedAt) / 1000)
+  const live = connection === 'live'
+  const connecting = connection === 'connecting'
+  const badgeClass = live
+    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+    : connecting
+      ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+      : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+  const dotClass = live
+    ? 'live-dot bg-emerald-400'
+    : connecting
+      ? 'bg-amber-400'
+      : 'bg-rose-400'
 
   return (
     <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-slate-800/80 bg-[#0a111b]/95 px-3 py-2">
@@ -58,22 +73,33 @@ export function TopBar({
       <label className="hidden items-center gap-2 rounded-md border border-slate-800 bg-slate-900/60 px-2 py-1.5 text-[11px] text-slate-400 md:flex">
         <span className="hidden xl:inline">Workspace:</span>
         <select
-          value={workspace}
+          value={workspaceId || workspaces[0]?.id || ''}
           onChange={(event) => onWorkspaceChange(event.target.value)}
           className="dark-select w-auto border-0 bg-transparent p-0 pr-4 text-[11px] font-medium text-slate-200"
           aria-label="Workspace"
+          disabled={workspaces.length === 0}
         >
-          {WORKSPACES.map((item) => (
-            <option key={item} value={item}>
-              {item}
+          {workspaces.length === 0 && <option value="">Solar Wind Analysis</option>}
+          {workspaces.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.name}
             </option>
           ))}
         </select>
       </label>
 
-      <span className="pill border-emerald-500/30 bg-emerald-500/10 tracking-wide text-emerald-400">
-        <span className="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400" />
-        LIVE STREAMING
+      <span
+        className={`pill tracking-wide ${badgeClass}`}
+        title={
+          live
+            ? 'Connected to the HELIOS telemetry stream'
+            : connecting
+              ? 'Stream connection is reconnecting'
+              : 'Backend stream is not reachable'
+        }
+      >
+        <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} />
+        {live ? 'LIVE STREAMING' : connecting ? 'STREAM RECONNECTING' : 'STREAM OFFLINE'}
       </span>
 
       <div className="ml-auto flex flex-wrap items-center gap-1.5">
@@ -106,7 +132,7 @@ export function TopBar({
           Add Plugin
         </button>
 
-        <button type="button" onClick={onSavePreset} className="btn-outline" title="Save layout as preset">
+        <button type="button" onClick={onSavePreset} className="btn-outline" title="Save layout as preset on the server">
           <Icon name={presetSaved ? 'check' : 'save'} className={`h-3.5 w-3.5 ${presetSaved ? 'text-emerald-400' : 'text-slate-400'}`} />
           {presetSaved ? 'Saved' : 'Save Preset'}
         </button>

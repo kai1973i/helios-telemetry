@@ -1,166 +1,288 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { clamp, nowTime } from '../lib/format'
-import type { AlertEntry, SatelliteReading, Telemetry } from '../types'
+import { useCallback, useEffect, useState } from 'react'
+import {
+  createTelemetryStream,
+  deleteAlert as deleteAlertApi,
+  getAlerts,
+  getLatestTelemetry,
+  type ApiAlert,
+  type ChannelReading,
+  type LatestTelemetry,
+} from '../api/client'
+import {
+  createInitialTelemetry,
+  seedBzHistory,
+  seedKpHistory,
+  seedWindHistory,
+  seedXray,
+} from '../data/seed'
+import { clamp } from '../lib/format'
+import type { AlertEntry, ConnectionStatus, SatelliteReading, Telemetry } from '../types'
 
-const ALERT_SOURCES: { source: string; severity: AlertEntry['severity'] }[] = [
-  { source: 'Solar Wind Velocity', severity: 'alert' },
-  { source: 'Solar Wind Prediction', severity: 'warn' },
-  { source: 'Geomagnetic Indices', severity: 'warn' },
-  { source: 'Aurora Oval Projection', severity: 'info' },
-  { source: 'Solar Flare Flux', severity: 'alert' },
-  { source: 'Satellite Sensor Health', severity: 'warn' },
-]
+const WIND_POINTS = 48
+const BZ_POINTS = 36
+const XRAY_POINTS = 48
+const KP_BARS = 12
+const MAX_ALERTS = 8
 
-function seedWindHistory(): number[] {
-  const history: number[] = []
-  for (let i = 0; i < 48; i += 1) {
-    const value =
-      600 + 52 * Math.sin(i / 4.2) + 32 * Math.sin(i / 1.7 + 0.8) + 26 * Math.cos(i / 2.9)
-    history.push(Math.round(clamp(value, 480, 760)))
-  }
-  history[history.length - 1] = 612
-  return history
+function round1(value: number): number {
+  return Number(value.toFixed(1))
 }
 
-function seedBzHistory(): number[] {
-  const history: number[] = []
-  for (let i = 0; i < 36; i += 1) {
-    const value = -7 + 4.5 * Math.sin(i / 3.4) + 2.2 * Math.sin(i / 1.3 + 1.1)
-    history.push(Number(value.toFixed(1)))
-  }
-  history[history.length - 1] = -8.4
-  return history
+/** Keep the newest server samples and fill the front with seed history. */
+function mergeSeries(seed: number[], incoming: number[], target: number): number[] {
+  const values = incoming.filter((value) => Number.isFinite(value))
+  if (values.length === 0) return seed.slice(-target)
+  if (values.length >= target) return values.slice(-target)
+  return [...seed.slice(-(target - values.length)), ...values]
 }
 
-function seedKpHistory(): number[] {
-  return [2.3, 3.1, 2.8, 3.7, 4.1, 3.6, 2.9, 3.4, 4.3, 4.8, 4.6, 5.2]
-}
-
-function seedXray(): number[] {
-  const series: number[] = []
-  for (let i = 0; i < 48; i += 1) {
-    const x = i / 47
-    const wave =
-      -6.75 + 0.22 * Math.sin(x * Math.PI * 2.2 + 0.4) + 0.14 * Math.sin(x * Math.PI * 5.1)
-    const bump =
-      1.55 * Math.exp(-Math.pow((x - 0.72) / 0.05, 2)) +
-      0.3 * Math.exp(-Math.pow((x - 0.74) / 0.1, 2))
-    series.push(wave + bump)
-  }
-  return series
-}
-
-function seedSatellites(): SatelliteReading[] {
-  return [
-    { id: 'dscovr', name: 'DSCOVR', latency: 82, thermal: 31 },
-    { id: 'soho', name: 'SOHO', latency: 214, thermal: 38 },
-    { id: 'ace', name: 'ACE', latency: 138, thermal: 29 },
-    { id: 'goes16', name: 'GOES-16', latency: 64, thermal: 27 },
-  ]
-}
-
-function seedAlerts(): AlertEntry[] {
-  return [
-    { id: 'a1', time: '12:23:44', source: 'Solar Wind Velocity', severity: 'alert' },
-    { id: 'a2', time: '12:22:45', source: 'Solar Wind Prediction', severity: 'warn' },
-    { id: 'a3', time: '11:25:44', source: 'Geomagnetic Indices', severity: 'warn' },
-    { id: 'a4', time: '12:22:35', source: 'Live Telemetry Alert Log', severity: 'warn' },
-  ]
-}
-
-function createInitialTelemetry(): Telemetry {
+function mapAlert(alert: ApiAlert): AlertEntry {
+  const time =
+    alert.time || new Date(alert.ts).toLocaleTimeString('en-GB', { hour12: false })
   return {
-    windSpeed: 612,
-    windHistory: seedWindHistory(),
-    bz: -8.4,
-    bx: -2.1,
-    by: -1.4,
-    bzHistory: seedBzHistory(),
-    kp: 5.2,
-    kpHistory: seedKpHistory(),
-    xray: seedXray(),
-    sats: seedSatellites(),
-    alerts: seedAlerts(),
-    updatedAt: Date.now(),
-    tick: 0,
+    id: alert.id,
+    time,
+    source: alert.title || alert.pluginId || 'HELIOS',
+    severity: alert.severity,
   }
 }
 
-function jitterAround(value: number, target: number, pull: number, noise: number): number {
-  return value + (target - value) * pull + (Math.random() - 0.5) * noise
+function mapSatellites(
+  payload: unknown,
+  fallback: SatelliteReading[],
+): SatelliteReading[] {
+  const satellites = (
+    payload as { satellites?: Array<{ id: string; name: string; latency: number; thermal: number }> } | undefined
+  )?.satellites
+  if (!Array.isArray(satellites) || satellites.length === 0) return fallback
+  return satellites.map((sat) => ({
+    id: sat.id,
+    name: sat.name,
+    latency: Math.round(sat.latency),
+    thermal: round1(sat.thermal),
+  }))
 }
 
-export function useTelemetry(intervalMs = 2000) {
+function applyReadings(prev: Telemetry, readings: Record<string, ChannelReading>): Telemetry {
+  const next: Telemetry = { ...prev, tick: prev.tick + 1, updatedAt: Date.now() }
+
+  const speed = readings['solar_wind.speed']
+  if (speed) {
+    next.windSpeed = Math.round(speed.value)
+    next.windHistory = [...prev.windHistory.slice(-(WIND_POINTS - 1)), next.windSpeed]
+  }
+
+  const bz = readings['imf.bz']
+  if (bz) {
+    next.bz = round1(bz.value)
+    next.bzHistory = [...prev.bzHistory.slice(-(BZ_POINTS - 1)), next.bz]
+  }
+  const bx = readings['imf.bx']
+  if (bx) next.bx = round1(bx.value)
+  const by = readings['imf.by']
+  if (by) next.by = round1(by.value)
+
+  const kp = readings['kp.index']
+  if (kp) {
+    next.kp = round1(kp.value)
+    const history = [...prev.kpHistory]
+    if (history.length === 0) history.push(next.kp)
+    history[history.length - 1] = next.kp
+    if (next.tick % 3 === 0) {
+      history.shift()
+      history.push(next.kp)
+    }
+    next.kpHistory = history
+  }
+
+  const xray = readings['goes.xray_flux']
+  if (xray) {
+    const logFlux = clamp(Math.log10(Math.max(xray.value, 1e-9)), -7.9, -3.3)
+    next.xray = [...prev.xray.slice(-(XRAY_POINTS - 1)), logFlux]
+  }
+
+  const sats = readings['sat.health']
+  if (sats) next.sats = mapSatellites(sats.payload, prev.sats)
+
+  return next
+}
+
+function applyLatest(prev: Telemetry, latest: LatestTelemetry, alerts: ApiAlert[]): Telemetry {
+  const widgets = latest.widgets
+  if (!widgets) return { ...prev, updatedAt: Date.now(), tick: latest.tick ?? prev.tick }
+
+  const wind = widgets.solarWind
+  const imf = widgets.imf
+  const kp = widgets.kp
+  const xray = widgets.xray
+
+  const windHistory = wind
+    ? mergeSeries(
+        seedWindHistory(),
+        (wind.history ?? []).map((point) => point.value),
+        WIND_POINTS,
+      )
+    : prev.windHistory
+
+  const bzHistory = imf
+    ? mergeSeries(
+        seedBzHistory(),
+        (imf.history ?? []).map((point) => point.value),
+        BZ_POINTS,
+      )
+    : prev.bzHistory
+
+  const kpHistory = kp
+    ? mergeSeries(
+        seedKpHistory(),
+        (kp.history ?? []).map((point) => point.value),
+        KP_BARS,
+      )
+    : prev.kpHistory
+
+  const xraySeries = xray
+    ? mergeSeries(
+        seedXray(),
+        (xray.history ?? []).map((point) =>
+          clamp(Math.log10(Math.max(point.value, 1e-9)), -7.9, -3.3),
+        ),
+        XRAY_POINTS,
+      )
+    : prev.xray
+
+  const satellites =
+    Array.isArray(widgets.sats) && widgets.sats.length > 0
+      ? widgets.sats.map((sat) => ({
+          id: sat.id,
+          name: sat.name,
+          latency: Math.round(sat.latency),
+          thermal: round1(sat.thermal),
+        }))
+      : prev.sats
+
+  const entries = alerts.map(mapAlert).slice(0, MAX_ALERTS)
+
+  return {
+    windSpeed: wind ? Math.round(wind.speed) : prev.windSpeed,
+    windHistory,
+    bz: imf ? round1(imf.bz) : prev.bz,
+    bx: imf && typeof imf.bx === 'number' ? round1(imf.bx) : prev.bx,
+    by: imf && typeof imf.by === 'number' ? round1(imf.by) : prev.by,
+    bzHistory,
+    kp: kp ? round1(kp.value) : prev.kp,
+    kpHistory,
+    xray: xraySeries,
+    sats: satellites,
+    alerts: entries.length > 0 ? entries : prev.alerts,
+    updatedAt: Date.now(),
+    tick: Math.max(prev.tick, latest.tick ?? 0),
+  }
+}
+
+function parseEnvelope(raw: string): { type?: string; data?: Record<string, unknown> } | null {
+  try {
+    return JSON.parse(raw) as { type?: string; data?: Record<string, unknown> }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Live telemetry from the HELIOS backend: REST snapshot first, then the SSE
+ * stream. If the backend is unreachable, seeded values stay on screen and the
+ * connection status is reported to the UI.
+ */
+export function useTelemetry() {
   const [data, setData] = useState<Telemetry>(createInitialTelemetry)
-  const alertSeq = useRef(100)
+  const [connection, setConnection] = useState<ConnectionStatus>('connecting')
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      setData((prev) => {
-        const tick = prev.tick + 1
-        const windSpeed = Math.round(
-          clamp(jitterAround(prev.windSpeed, 612, 0.07, 26), 480, 760),
-        )
-        const windHistory = [...prev.windHistory.slice(1), windSpeed]
+    let cancelled = false
+    let hasOpened = false
 
-        const bz = Number(clamp(jitterAround(prev.bz, -8.4, 0.07, 1.3), -18, 4).toFixed(1))
-        const bx = Number(clamp(jitterAround(prev.bx, -2.0, 0.06, 0.6), -9, 6).toFixed(1))
-        const by = Number(clamp(jitterAround(prev.by, -1.5, 0.06, 0.6), -9, 6).toFixed(1))
-        const bzHistory = [...prev.bzHistory.slice(1), bz]
+    void (async () => {
+      try {
+        const [latest, alertRes] = await Promise.all([
+          getLatestTelemetry(),
+          getAlerts({ limit: MAX_ALERTS }),
+        ])
+        if (cancelled) return
+        setData((prev) => applyLatest(prev, latest, alertRes.alerts ?? []))
+      } catch (err) {
+        console.warn('[helios] initial telemetry fetch failed', err)
+      }
+    })()
 
-        const kp = Number(clamp(jitterAround(prev.kp, 5.2, 0.08, 0.12), 3.6, 7.4).toFixed(1))
-        const kpHistory = [...prev.kpHistory]
-        kpHistory[kpHistory.length - 1] = kp
-        if (tick % 3 === 0) {
-          kpHistory.shift()
-          kpHistory.push(kp)
-        }
+    const source = createTelemetryStream()
 
-        const xray = prev.xray.map((value, i) => {
-          const isPeak = i > 30 && i < 40
-          const noise = (Math.random() - 0.5) * (isPeak ? 0.035 : 0.06)
-          return clamp(value + noise, -7.9, -3.4)
-        })
+    const onReadings = (readings: Record<string, ChannelReading> | undefined) => {
+      if (cancelled || !readings) return
+      setData((prev) => applyReadings(prev, readings))
+    }
 
-        const sats = prev.sats.map((sat) => ({
-          ...sat,
-          latency: Math.round(clamp(sat.latency * (1 + (Math.random() - 0.5) * 0.05), 30, 600)),
-          thermal: Number(clamp(sat.thermal + (Math.random() - 0.5) * 0.4, 18, 58).toFixed(1)),
-        }))
+    const onSnapshot = (event: Event) => {
+      const envelope = parseEnvelope((event as MessageEvent<string>).data)
+      if (!envelope) return
+      onReadings(envelope.data?.readings as Record<string, ChannelReading> | undefined)
+    }
 
-        let alerts = prev.alerts
-        if (tick % 7 === 0) {
-          alertSeq.current += 1
-          const pick = ALERT_SOURCES[Math.floor(Math.random() * ALERT_SOURCES.length)]
-          const next: AlertEntry = {
-            id: `a-${alertSeq.current}`,
-            time: nowTime(),
-            source: pick.source,
-            severity: pick.severity,
-          }
-          alerts = [next, ...prev.alerts].slice(0, 8)
-        }
+    const onTelemetry = (event: Event) => {
+      const envelope = parseEnvelope((event as MessageEvent<string>).data)
+      if (!envelope) return
+      onReadings(envelope.data?.channels as Record<string, ChannelReading> | undefined)
+      if (cancelled) return
+      hasOpened = true
+      setConnection('live')
+    }
 
-        return {
-          windSpeed,
-          windHistory,
-          bz,
-          bx,
-          by,
-          bzHistory,
-          kp,
-          kpHistory,
-          xray,
-          sats,
-          alerts,
-          updatedAt: Date.now(),
-          tick,
-        }
-      })
-    }, intervalMs)
+    const onAlert = (event: Event) => {
+      const envelope = parseEnvelope((event as MessageEvent<string>).data)
+      const alert = envelope?.data?.alert as ApiAlert | undefined
+      if (!alert || cancelled) return
+      const entry = mapAlert(alert)
+      setData((prev) => ({
+        ...prev,
+        alerts: [entry, ...prev.alerts.filter((item) => item.id !== entry.id)].slice(0, MAX_ALERTS),
+        updatedAt: Date.now(),
+      }))
+    }
 
-    return () => window.clearInterval(timer)
-  }, [intervalMs])
+    const onAlertUpdate = (event: Event) => {
+      const envelope = parseEnvelope((event as MessageEvent<string>).data)
+      const alert = envelope?.data?.alert as ApiAlert | undefined
+      if (!alert || cancelled) return
+      const entry = mapAlert(alert)
+      setData((prev) => ({
+        ...prev,
+        alerts: prev.alerts.map((item) =>
+          item.id === entry.id ? { ...item, source: entry.source, severity: entry.severity } : item,
+        ),
+      }))
+    }
+
+    source.onopen = () => {
+      if (cancelled) return
+      hasOpened = true
+      setConnection('live')
+    }
+    source.onerror = () => {
+      if (cancelled) return
+      setConnection(hasOpened ? 'connecting' : 'offline')
+    }
+    source.addEventListener('snapshot', onSnapshot)
+    source.addEventListener('telemetry', onTelemetry)
+    source.addEventListener('alert', onAlert)
+    source.addEventListener('alert_update', onAlertUpdate)
+
+    return () => {
+      cancelled = true
+      source.removeEventListener('snapshot', onSnapshot)
+      source.removeEventListener('telemetry', onTelemetry)
+      source.removeEventListener('alert', onAlert)
+      source.removeEventListener('alert_update', onAlertUpdate)
+      source.close()
+    }
+  }, [])
 
   const updateAlert = useCallback((id: string, source: string) => {
     setData((prev) => ({
@@ -170,8 +292,15 @@ export function useTelemetry(intervalMs = 2000) {
   }, [])
 
   const deleteAlert = useCallback((id: string) => {
-    setData((prev) => ({ ...prev, alerts: prev.alerts.filter((alert) => alert.id !== id) }))
+    void (async () => {
+      try {
+        await deleteAlertApi(id)
+        setData((prev) => ({ ...prev, alerts: prev.alerts.filter((alert) => alert.id !== id) }))
+      } catch (err) {
+        console.warn('[helios] alert delete failed', err)
+      }
+    })()
   }, [])
 
-  return { data, updateAlert, deleteAlert }
+  return { data, connection, updateAlert, deleteAlert }
 }

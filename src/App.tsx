@@ -1,4 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
+import {
+  ApiRequestError,
+  createPreset,
+  getPluginConfig,
+  getPlugins,
+  getPreset,
+  getPresets,
+  getWorkspaces,
+  putPluginConfig,
+  putWorkspace,
+  toWidgetConfig,
+  updatePreset,
+  type BackendWorkspace,
+  type PluginConfigView,
+} from './api/client'
 import { Icon } from './components/Icon'
 import { Inspector } from './components/Inspector'
 import { Sidebar } from './components/Sidebar'
@@ -6,13 +21,28 @@ import { TabBar } from './components/TabBar'
 import { TopBar } from './components/TopBar'
 import { WidgetFrame } from './components/WidgetFrame'
 import { WidgetRenderer } from './components/widgets/WidgetRenderer'
+import {
+  buildCatalog,
+  layoutToPreset,
+  pluginConfigsFromCatalog,
+  tabsToBackend,
+  workspaceToState,
+} from './data/catalog'
 import { createDefaultTabs, makeWidget, PLUGIN_ORDER, PLUGINS } from './data/plugins'
 import { useTelemetry } from './hooks/useTelemetry'
-import type { PluginType, PresetState, TabDef, WidgetConfig } from './types'
+import type {
+  PluginMeta,
+  PluginType,
+  PresetState,
+  TabDef,
+  WidgetConfig,
+  WidgetInstance,
+} from './types'
 
 const PRESET_KEY = 'helios-preset-v1'
 const PLUGIN_PREFIX = 'plugin:'
 const WIDGET_PREFIX = 'widget:'
+const PRESET_NAME = 'Saved Layout'
 
 function createDefaultState(): PresetState {
   const tabs = createDefaultTabs()
@@ -20,71 +50,37 @@ function createDefaultState(): PresetState {
   return { tabs, activeTabId: preferred.id, customizable: true }
 }
 
-function normalizePreset(raw: unknown): PresetState | null {
-  if (!raw || typeof raw !== 'object') return null
-  const candidate = raw as Partial<PresetState>
-  if (!Array.isArray(candidate.tabs) || candidate.tabs.length === 0) return null
-
-  const tabs: TabDef[] = []
-  for (const tab of candidate.tabs) {
-    if (
-      !tab ||
-      typeof tab.id !== 'string' ||
-      typeof tab.label !== 'string' ||
-      !Array.isArray(tab.widgets)
-    ) {
-      return null
-    }
-    const widgets = []
-    for (const widget of tab.widgets) {
-      if (
-        !widget ||
-        typeof widget.id !== 'string' ||
-        typeof widget.type !== 'string' ||
-        !(widget.type in PLUGINS)
-      ) {
-        return null
-      }
-      const type = widget.type as PluginType
-      widgets.push({
-        id: widget.id,
-        type,
-        config: { ...PLUGINS[type].defaultConfig, ...(widget.config ?? {}) },
-      })
-    }
-    const rawIcon = (tab as { icon?: unknown }).icon
-    const icon = typeof rawIcon === 'string' ? (rawIcon as TabDef['icon']) : 'grid'
-    tabs.push({ id: tab.id, label: tab.label, icon, widgets })
+function conflictVersion(err: unknown): number | null {
+  if (err instanceof ApiRequestError && err.status === 412) {
+    const details = err.details as { currentVersion?: unknown } | undefined
+    if (typeof details?.currentVersion === 'number') return details.currentVersion
   }
-
-  const activeTabId =
-    typeof candidate.activeTabId === 'string' && tabs.some((tab) => tab.id === candidate.activeTabId)
-      ? candidate.activeTabId
-      : tabs[0].id
-
-  return { tabs, activeTabId, customizable: candidate.customizable !== false }
-}
-
-function loadPreset(): PresetState | null {
-  try {
-    const raw = window.localStorage.getItem(PRESET_KEY)
-    if (!raw) return null
-    return normalizePreset(JSON.parse(raw))
-  } catch {
-    return null
-  }
+  return null
 }
 
 export default function App() {
-  const [state, setState] = useState<PresetState>(() => loadPreset() ?? createDefaultState())
+  const [state, setState] = useState<PresetState>(() => createDefaultState())
   const { tabs, activeTabId, customizable } = state
-  const { data, updateAlert, deleteAlert } = useTelemetry(2000)
+  const { data, connection, updateAlert, deleteAlert } = useTelemetry()
+
+  const [catalog, setCatalog] = useState<Record<PluginType, PluginMeta>>(PLUGINS)
+  const catalogRef = useRef(catalog)
+  useEffect(() => {
+    catalogRef.current = catalog
+  }, [catalog])
+
+  const [backendWorkspaces, setBackendWorkspaces] = useState<BackendWorkspace[]>([])
+  const [workspaceId, setWorkspaceId] = useState('')
+  const [backendReady, setBackendReady] = useState(false)
+  const workspaceVersionRef = useRef<number | null>(null)
+  const configVersionsRef = useRef<Partial<Record<PluginType, number>>>({})
+  const presetRef = useRef<{ id: string; version: number } | null>(null)
+  const skipPersistRef = useRef(false)
 
   const [selectedWidgetId, setSelectedWidgetId] = useState<string | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [inspectorOpen, setInspectorOpen] = useState(true)
   const [query, setQuery] = useState('')
-  const [workspace, setWorkspace] = useState('Solar Wind Analysis')
   const [presetSaved, setPresetSaved] = useState(false)
   const [toast, setToast] = useState<{ id: number; text: string } | null>(null)
 
@@ -104,15 +100,122 @@ export default function App() {
     toastSeq.current += 1
     setToast({ id: toastSeq.current, text })
     if (toastTimer.current) window.clearTimeout(toastTimer.current)
-    toastTimer.current = window.setTimeout(() => setToast(null), 2200)
+    toastTimer.current = window.setTimeout(() => setToast(null), 2600)
   }, [])
+
+  // ---------- bootstrap from backend: plugins, configs, workspace, preset ----------
+  useEffect(() => {
+    let cancelled = false
+
+    void (async () => {
+      try {
+        const [pluginRes, wsRes, presetRes] = await Promise.all([
+          getPlugins(),
+          getWorkspaces(),
+          getPresets(),
+        ])
+        if (cancelled) return
+
+        const manifests = pluginRes.plugins.filter((plugin) => plugin.id in PLUGINS)
+        const configPairs = await Promise.all(
+          manifests.map(async (manifest) => {
+            try {
+              return [manifest.id, await getPluginConfig(manifest.id)] as const
+            } catch {
+              return null
+            }
+          }),
+        )
+        if (cancelled) return
+
+        const configs: Record<string, PluginConfigView> = {}
+        const versions: Partial<Record<PluginType, number>> = {}
+        for (const pair of configPairs) {
+          if (!pair) continue
+          configs[pair[0]] = pair[1]
+          versions[pair[0] as PluginType] = pair[1].version
+        }
+        configVersionsRef.current = versions
+
+        const nextCatalog = buildCatalog(manifests, configs)
+        setCatalog(nextCatalog)
+        catalogRef.current = nextCatalog
+
+        const workspaces = wsRes.workspaces ?? []
+        setBackendWorkspaces(workspaces)
+        const workspace =
+          workspaces.find((item) => item.id === wsRes.activeWorkspaceId) ?? workspaces[0]
+
+        if (workspace) {
+          const converted = workspaceToState(workspace, nextCatalog)
+          if (converted) {
+            skipPersistRef.current = true
+            setState(converted)
+          }
+          setWorkspaceId(workspace.id)
+          workspaceVersionRef.current = workspace.version
+
+          const preset =
+            (presetRes.presets ?? []).find((item) => item.workspaceId === workspace.id) ?? null
+          presetRef.current = preset ? { id: preset.id, version: preset.version } : null
+        }
+
+        setBackendReady(true)
+      } catch (err) {
+        console.warn('[helios] backend unavailable, using local fallback', err)
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // ---------- persist workspace layout on changes (debounced, ETag guarded) ----------
+  useEffect(() => {
+    if (!backendReady || !workspaceId) return
+    if (skipPersistRef.current) {
+      skipPersistRef.current = false
+      return
+    }
+
+    const handle = window.setTimeout(() => {
+      const version = workspaceVersionRef.current
+      if (version === null) return
+      void (async () => {
+        try {
+          const res = await putWorkspace(
+            workspaceId,
+            {
+              activeTabId: state.activeTabId,
+              customizable: state.customizable,
+              tabs: tabsToBackend(state.tabs, catalogRef.current),
+              version,
+            },
+            version,
+          )
+          workspaceVersionRef.current = res.workspace.version
+        } catch (err) {
+          const latest = conflictVersion(err)
+          if (latest !== null) {
+            workspaceVersionRef.current = latest
+            showToast('Workspace changed elsewhere. Newest version will be used next.')
+          } else {
+            console.warn('[helios] workspace save failed', err)
+          }
+        }
+      })()
+    }, 700)
+
+    return () => window.clearTimeout(handle)
+  }, [state, backendReady, workspaceId, showToast])
 
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0]
   const widgets = activeTab.widgets
   const selectedWidget = widgets.find((widget) => widget.id === selectedWidgetId) ?? null
-  const selectedMeta = selectedWidget ? PLUGINS[selectedWidget.type] : null
+  const selectedMeta = selectedWidget ? catalog[selectedWidget.type] : null
 
-  const allPlugins = useMemo(() => PLUGIN_ORDER.map((type) => PLUGINS[type]), [])
+  const allPlugins = useMemo(() => PLUGIN_ORDER.map((type) => catalog[type]), [catalog])
   const filteredPlugins = useMemo(() => {
     const q = query.trim().toLowerCase()
     if (!q) return allPlugins
@@ -137,7 +240,7 @@ export default function App() {
 
   const addWidget = useCallback(
     (type: PluginType, index?: number) => {
-      const widget = makeWidget(type)
+      const widget = makeWidget(type, catalogRef.current[type].defaultConfig)
       updateActiveTab((tab) => {
         const next = [...tab.widgets]
         const at = index !== undefined && index >= 0 && index <= next.length ? index : next.length
@@ -146,7 +249,7 @@ export default function App() {
       })
       setSelectedWidgetId(widget.id)
       setInspectorOpen(true)
-      showToast(`Added ${PLUGINS[type].name}`)
+      showToast(`Added ${catalogRef.current[type].name}`)
     },
     [updateActiveTab, showToast],
   )
@@ -155,18 +258,6 @@ export default function App() {
     (id: string) => {
       updateActiveTab((tab) => ({ ...tab, widgets: tab.widgets.filter((widget) => widget.id !== id) }))
       setSelectedWidgetId((prev) => (prev === id ? null : prev))
-    },
-    [updateActiveTab],
-  )
-
-  const updateWidgetConfig = useCallback(
-    (id: string, config: WidgetConfig) => {
-      updateActiveTab((tab) => ({
-        ...tab,
-        widgets: tab.widgets.map((widget) =>
-          widget.id === id ? { ...widget, config: { ...config } } : widget,
-        ),
-      }))
     },
     [updateActiveTab],
   )
@@ -203,7 +294,7 @@ export default function App() {
     const payload = event.dataTransfer.getData('text/plain')
     if (payload.startsWith(PLUGIN_PREFIX)) {
       const type = payload.slice(PLUGIN_PREFIX.length) as PluginType
-      if (!(type in PLUGINS)) return
+      if (!(type in catalogRef.current)) return
       const targetIndex = widgets.findIndex((widget) => widget.id === targetId)
       addWidget(type, targetIndex >= 0 ? targetIndex : undefined)
     } else if (payload.startsWith(WIDGET_PREFIX)) {
@@ -218,7 +309,7 @@ export default function App() {
     const payload = event.dataTransfer.getData('text/plain')
     if (payload.startsWith(PLUGIN_PREFIX)) {
       const type = payload.slice(PLUGIN_PREFIX.length) as PluginType
-      if (type in PLUGINS) addWidget(type)
+      if (type in catalogRef.current) addWidget(type)
     } else if (payload.startsWith(WIDGET_PREFIX)) {
       const dragId = payload.slice(WIDGET_PREFIX.length)
       if (dragId) moveWidget(dragId)
@@ -255,15 +346,161 @@ export default function App() {
     addWidget(nextType)
   }
 
-  const savePreset = () => {
+  const switchWorkspace = (id: string) => {
+    const target = backendWorkspaces.find((workspace) => workspace.id === id)
+    if (!target) return
+    const converted = workspaceToState(target, catalogRef.current)
+    if (converted) {
+      skipPersistRef.current = true
+      setState(converted)
+    }
+    setWorkspaceId(id)
+    workspaceVersionRef.current = target.version
+    setSelectedWidgetId(null)
+  }
+
+  // ---------- inspector: validate + persist plugin config on the server ----------
+  const applyCatalogConfig = useCallback(
+    (type: PluginType, config: Record<string, unknown>, version: number) => {
+      const nextConfig = toWidgetConfig(config)
+      configVersionsRef.current[type] = version
+      setCatalog((prev) => {
+        const next = {
+          ...prev,
+          [type]: { ...prev[type], defaultConfig: { ...nextConfig } },
+        }
+        catalogRef.current = next
+        return next
+      })
+      setState((prev) => ({
+        ...prev,
+        tabs: prev.tabs.map((tab) => ({
+          ...tab,
+          widgets: tab.widgets.map((widget) =>
+            widget.type === type ? { ...widget, config: { ...widget.config, ...nextConfig } } : widget,
+          ),
+        })),
+      }))
+    },
+    [],
+  )
+
+  const applyWidgetConfig = useCallback(
+    async (widget: WidgetInstance, config: WidgetConfig) => {
+      const type = widget.type
+      const name = catalogRef.current[type].name
+      try {
+        let version = configVersionsRef.current[type]
+        if (version === undefined) {
+          const current = await getPluginConfig(type)
+          version = current.version
+          configVersionsRef.current[type] = current.version
+        }
+        const saved = await putPluginConfig(type, config, version)
+        applyCatalogConfig(type, saved.config, saved.version)
+        showToast(`${name} updated`)
+      } catch (err) {
+        const latest = conflictVersion(err)
+        if (latest !== null) {
+          try {
+            const current = await getPluginConfig(type)
+            applyCatalogConfig(type, current.config, current.version)
+            showToast(`${name} changed elsewhere. Latest settings loaded.`)
+          } catch {
+            showToast(`${name} changed elsewhere. Reload to sync.`)
+          }
+          return
+        }
+        if (err instanceof ApiRequestError && err.status === 422) {
+          const details = err.details as { issues?: Array<{ path?: string; message?: string }> } | undefined
+          const issue = details?.issues?.[0]
+          showToast(issue ? `Invalid setting: ${issue.message ?? 'rejected by server'}` : 'Invalid configuration')
+          return
+        }
+        showToast(`Could not save ${name} settings`)
+      }
+    },
+    [applyCatalogConfig, showToast],
+  )
+
+  // ---------- save preset (layout + plugin configs) on the server ----------
+  const savePreset = async () => {
+    const layout = layoutToPreset(state, catalogRef.current)
+    const pluginConfigs = pluginConfigsFromCatalog(catalogRef.current)
+
     try {
+      if (backendReady) {
+        // 1. Persist the current workspace layout (and keep its version in sync).
+        if (workspaceId && workspaceVersionRef.current !== null) {
+          try {
+            const res = await putWorkspace(
+              workspaceId,
+              {
+                activeTabId: layout.activeTabId,
+                customizable: layout.customizable,
+                tabs: layout.tabs,
+                version: workspaceVersionRef.current,
+              },
+              workspaceVersionRef.current,
+            )
+            workspaceVersionRef.current = res.workspace.version
+          } catch (err) {
+            const latest = conflictVersion(err)
+            if (latest === null) throw err
+            workspaceVersionRef.current = latest
+          }
+        }
+
+        // 2. Create or update the preset record with optimistic concurrency.
+        let saved
+        if (presetRef.current) {
+          const existing = presetRef.current
+          try {
+            const res = await updatePreset(
+              existing.id,
+              { layout, pluginConfigs, version: existing.version },
+              existing.version,
+            )
+            saved = res.preset
+          } catch (err) {
+            const latest = conflictVersion(err)
+            if (latest === null) throw err
+            const fresh = await getPreset(existing.id)
+            presetRef.current = { id: fresh.preset.id, version: fresh.preset.version }
+            const retry = await updatePreset(
+              existing.id,
+              { layout, pluginConfigs, version: fresh.preset.version },
+              fresh.preset.version,
+            )
+            saved = retry.preset
+          }
+        } else {
+          const created = await createPreset({
+            name: PRESET_NAME,
+            workspaceId: workspaceId || undefined,
+            layout,
+            pluginConfigs,
+          })
+          saved = created.preset
+        }
+
+        presetRef.current = { id: saved.id, version: saved.version }
+        setPresetSaved(true)
+        if (savedTimer.current) window.clearTimeout(savedTimer.current)
+        savedTimer.current = window.setTimeout(() => setPresetSaved(false), 1800)
+        showToast(`Preset "${saved.name}" saved on server (v${saved.version})`)
+        return
+      }
+
+      // Fallback when the backend is offline: keep the layout in this browser only.
       window.localStorage.setItem(PRESET_KEY, JSON.stringify(state))
       setPresetSaved(true)
       if (savedTimer.current) window.clearTimeout(savedTimer.current)
       savedTimer.current = window.setTimeout(() => setPresetSaved(false), 1800)
-      showToast('Preset saved — the layout restores on reload')
-    } catch {
-      showToast('Could not save the preset in this browser')
+      showToast('Backend offline — preset saved in this browser only')
+    } catch (err) {
+      const message = err instanceof ApiRequestError ? err.message : 'unknown error'
+      showToast(`Could not save preset: ${message}`)
     }
   }
 
@@ -274,14 +511,18 @@ export default function App() {
   return (
     <div className="flex min-h-screen flex-col md:h-screen md:overflow-hidden">
       <TopBar
-        workspace={workspace}
-        onWorkspaceChange={setWorkspace}
+        workspaces={backendWorkspaces.map((workspace) => ({ id: workspace.id, name: workspace.name }))}
+        workspaceId={workspaceId}
+        onWorkspaceChange={switchWorkspace}
         customizable={customizable}
         onToggleCustomizable={toggleCustomizable}
         onAddPlugin={addNextPlugin}
-        onSavePreset={savePreset}
+        onSavePreset={() => {
+          void savePreset()
+        }}
         presetSaved={presetSaved}
         updatedAt={data.updatedAt}
+        connection={connection}
         query={query}
         onQueryChange={setQuery}
       />
@@ -310,7 +551,7 @@ export default function App() {
             onDrop={handleDropOnGrid}
           >
             {widgets.map((widget) => {
-              const meta = PLUGINS[widget.type]
+              const meta = catalog[widget.type]
               return (
                 <div key={widget.id} className={`min-w-0 ${meta.span}`}>
                   <WidgetFrame
@@ -368,8 +609,7 @@ export default function App() {
           meta={selectedMeta}
           onApply={(config) => {
             if (!selectedWidget) return
-            updateWidgetConfig(selectedWidget.id, config)
-            showToast(`${PLUGINS[selectedWidget.type].name} updated`)
+            void applyWidgetConfig(selectedWidget, config)
           }}
         />
       </div>

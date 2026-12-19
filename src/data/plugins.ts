@@ -1,6 +1,6 @@
 import type { IconName } from '../components/Icon'
 import { fluxClass } from '../lib/format'
-import type { PluginMeta, PluginType, SchemaField, TabDef, WidgetInstance } from '../types'
+import type { PluginMeta, PluginType, SchemaField, TabDef, WidgetConfig, WidgetInstance } from '../types'
 
 const pollingField: SchemaField = {
   kind: 'select',
@@ -64,7 +64,7 @@ export const PLUGINS: Record<PluginType, PluginMeta> = {
     icon: 'compass',
     iconWrap: 'border-amber-500/30 bg-amber-500/10',
     iconColor: 'text-amber-300',
-    span: '@3xl:col-span-4',
+    span: '@3xl:col-span-5',
     defaultConfig: {
       showSparkline: true,
       showComponents: true,
@@ -95,7 +95,7 @@ export const PLUGINS: Record<PluginType, PluginMeta> = {
     icon: 'bars',
     iconWrap: 'border-orange-500/30 bg-orange-500/10',
     iconColor: 'text-orange-300',
-    span: '@3xl:col-span-3',
+    span: '@3xl:col-span-4',
     defaultConfig: {
       showBars: true,
       showForecast: true,
@@ -281,12 +281,12 @@ export const PLUGIN_ORDER: PluginType[] = [
 
 let widgetSeq = 0
 
-export function makeWidget(type: PluginType): WidgetInstance {
+export function makeWidget(type: PluginType, defaults?: WidgetConfig): WidgetInstance {
   widgetSeq += 1
   return {
     id: `${type}-${Date.now().toString(36)}-${widgetSeq}`,
     type,
-    config: { ...PLUGINS[type].defaultConfig },
+    config: { ...(defaults ?? PLUGINS[type].defaultConfig) },
   }
 }
 
@@ -341,6 +341,6 @@ export function createDefaultTabs(): TabDef[] {
     id: tab.id,
     label: tab.label,
     icon: tab.icon,
-    widgets: tab.types.map(makeWidget),
+    widgets: tab.types.map((type) => makeWidget(type)),
   }))
 }
